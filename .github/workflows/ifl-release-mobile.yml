@@ -103,13 +103,20 @@ jobs:
             --title "IFL Chat for Android ${VERSION} (${BUILD})" \
             --notes "Signed APK for members without Google Play. It does not update itself; install the next one over it." \
             "ifl-chat-${VERSION}-${BUILD}.apk" SHA256SUMS
+      - name: The tag still points at the commit that was built
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          NOW=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
+          if [ "$NOW" != "$GITHUB_SHA" ]; then echo "::error::tag $TAG now points at ${NOW:-nothing}, not $GITHUB_SHA"; exit 1; fi
       - name: Upload the AAB to Play internal testing
         working-directory: fastlane
         env:
           SUPPLY_JSON_KEY: ${{ runner.temp }}/play.json
         run: |
-          # The account's email is not secret; it shows which key the secret holds.
-          echo "Play service account: $(jq -r '.client_email // "missing"' "$SUPPLY_JSON_KEY")"
+          # A fingerprint of the account's email shows which key the secret holds
+          # (compare: jq -r .client_email key.json | sha256sum | cut -c1-12).
+          echo "Play service account fingerprint: $(jq -r '.client_email // "missing"' "$SUPPLY_JSON_KEY" | sha256sum | cut -c1-12)"
           bundle exec fastlane android deploy file:"$GITHUB_WORKSPACE/IFL_Chat.aab" --env ifl
       - name: Remove signing material
         if: always()

@@ -1,6 +1,6 @@
 name: ifl-release-mobile
 # Runs only for a pushed tag ifl-mobile-v<package.json version>[-r<n>] (the
-# `release` environment accepts only those tags and waits for Josh). No
+# `release` environment accepts only those tags). No
 # workflow_dispatch: a dispatch from a branch could reach the signing secrets.
 # No caches: every dependency is installed fresh (ifl-release-deps). Before
 # each upload the tag must still point at the commit that was built.
@@ -61,6 +61,10 @@ jobs:
             echo "MATTERMOST_RELEASE_STORE_FILE=ifl-upload.jks"
             echo "MATTERMOST_RELEASE_KEY_ALIAS=$ANDROID_KEY_ALIAS"
             echo "MATTERMOST_RELEASE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+            # Maven Central answers shared runner IPs with 429 at times; wait
+            # 2s, 4s ... 64s between tries instead of Gradle's 3 quick retries.
+            echo "systemProp.org.gradle.internal.repository.max.retries=6"
+            echo "systemProp.org.gradle.internal.repository.initial.backoff=2000"
           } >> android/gradle.properties
       - name: Build number
         # fastlane's set_app_build_number also sets the iOS number with
@@ -85,22 +89,6 @@ jobs:
         run: |
           NOW=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
           if [ "$NOW" != "$GITHUB_SHA" ]; then echo "::error::tag $TAG now points at ${NOW:-nothing}, not $GITHUB_SHA"; exit 1; fi
-      - name: Upload the AAB to Play internal testing
-        working-directory: fastlane
-        env:
-          SUPPLY_JSON_KEY: ${{ runner.temp }}/play.json
-        run: bundle exec fastlane android deploy file:"$GITHUB_WORKSPACE/IFL_Chat.aab" --env ifl
-      - name: Remove signing material
-        if: always()
-        run: |
-          rm -f android/app/ifl-upload.jks android/app/google-services.json "${RUNNER_TEMP:?}/play.json"
-          git checkout -- android/gradle.properties || true
-      - name: The tag still points at the commit that was built
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          NOW=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
-          if [ "$NOW" != "$GITHUB_SHA" ]; then echo "::error::tag $TAG now points at ${NOW:-nothing}, not $GITHUB_SHA"; exit 1; fi
       - name: APK on the tag's GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -115,9 +103,55 @@ jobs:
             --title "IFL Chat for Android ${VERSION} (${BUILD})" \
             --notes "Signed APK for members without Google Play. It does not update itself; install the next one over it." \
             "ifl-chat-${VERSION}-${BUILD}.apk" SHA256SUMS
+      - name: The tag still points at the commit that was built
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          NOW=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
+          if [ "$NOW" != "$GITHUB_SHA" ]; then echo "::error::tag $TAG now points at ${NOW:-nothing}, not $GITHUB_SHA"; exit 1; fi
+      - name: Upload the AAB to Play internal testing
+        working-directory: fastlane
+        env:
+          SUPPLY_JSON_KEY: ${{ runner.temp }}/play.json
+        run: |
+          # A fingerprint of the account's email shows which key the secret holds
+          # (compare: jq -r .client_email key.json | sha256sum | cut -c1-12).
+          echo "Play service account fingerprint: $(jq -r '.client_email // "missing"' "$SUPPLY_JSON_KEY" | sha256sum | cut -c1-12)"
+          bundle exec fastlane android deploy file:"$GITHUB_WORKSPACE/IFL_Chat.aab" --env ifl
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f android/app/ifl-upload.jks android/app/google-services.json "${RUNNER_TEMP:?}/play.json"
+          git checkout -- android/gradle.properties || true
+
+  ios-ready:
+    # Until the App Store Connect key and match secrets exist, skip iOS with a
+    # notice instead of failing every release (issue #10).
+    if: startsWith(github.ref, 'refs/tags/ifl-mobile-v')
+    runs-on: ubuntu-24.04
+    environment: release
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          A: ${{ secrets.APPLE_TEAM_ID }}
+          B: ${{ secrets.ASC_API_KEY_ID }}
+          C: ${{ secrets.ASC_API_ISSUER_ID }}
+          D: ${{ secrets.ASC_API_KEY_P8 }}
+          E: ${{ secrets.MATCH_PASSWORD }}
+          F: ${{ secrets.MATCH_GIT_DEPLOY_KEY }}
+        run: |
+          if [ -n "$A" ] && [ -n "$B" ] && [ -n "$C" ] && [ -n "$D" ] && [ -n "$E" ] && [ -n "$F" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::iOS skipped: the App Store Connect and match secrets are not all set"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
   ios:
-    if: startsWith(github.ref, 'refs/tags/ifl-mobile-v')
+    needs: ios-ready
+    if: needs.ios-ready.outputs.ready == 'true'
     runs-on: macos-15
     timeout-minutes: 150
     environment: release
